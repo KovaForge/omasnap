@@ -14,15 +14,19 @@
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QHash>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLinearGradient>
+#include <QLocale>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointF>
@@ -31,10 +35,13 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QtTypes>
 
 #include <QUrl>
+#include <QUuid>
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
@@ -314,12 +321,20 @@ struct ProcessResult {
   QByteArray error;
   int exitCode = -1;
   bool finished = false;
+  bool outputTooLarge = false;
 };
 
+/// Runs `program` and collects its output. With `maxOutputBytes` set, stdout
+/// is read as it arrives and the process is stopped as soon as it exceeds
+/// that size, so a large or endless stream is never buffered in full.
 ProcessResult runProcess(const QString &program, const QStringList &arguments,
-                         const QByteArray &input = {}, int timeoutMs = 10000) {
+                         const QByteArray &input = {}, int timeoutMs = 10000,
+                         const QProcessEnvironment &environment = {},
+                         qint64 maxOutputBytes = -1) {
   QProcess process;
   process.setProcessChannelMode(QProcess::SeparateChannels);
+  if (!environment.isEmpty())
+    process.setProcessEnvironment(environment);
   process.start(program, arguments);
   if (!process.waitForStarted(2000))
     return {{}, process.errorString().toUtf8(), -1, false};
@@ -327,6 +342,33 @@ ProcessResult runProcess(const QString &program, const QStringList &arguments,
   if (!input.isEmpty())
     process.write(input);
   process.closeWriteChannel();
+  if (maxOutputBytes >= 0) {
+    QByteArray output;
+    const QDeadlineTimer deadline(timeoutMs);
+    bool running = true;
+    while (running) {
+      running = process.state() != QProcess::NotRunning &&
+                !deadline.hasExpired();
+      if (running)
+        process.waitForReadyRead(
+            static_cast<int>(std::max<qint64>(1, deadline.remainingTime())));
+      output += process.readAllStandardOutput();
+      if (output.size() > maxOutputBytes) {
+        process.kill();
+        process.waitForFinished(1000);
+        ProcessResult refused;
+        refused.outputTooLarge = true;
+        return refused;
+      }
+    }
+    const bool finished = process.state() == QProcess::NotRunning;
+    if (!finished) {
+      process.kill();
+      process.waitForFinished(1000);
+    }
+    return {output, process.readAllStandardError(),
+            finished ? process.exitCode() : -1, finished};
+  }
   const bool finished = process.waitForFinished(timeoutMs);
   if (!finished)
     process.kill();
@@ -1398,9 +1440,26 @@ QImage renderCapture(const CaptureData &capture, const QRectF &selection,
       capture.source.width() / static_cast<qreal>(capture.previewSize.width());
   const qreal sourceScaleY =
       capture.source.height() / static_cast<qreal>(capture.previewSize.height());
-  // A document already has its final pixels. Its integer logical size can
-  // round at fractional scales; do not resize the image to undo that rounding.
-  const bool highDpi = capture.monitor.scale > 1.0 && !capture.preserveSourceResolution;
+  // Loaded documents keep their own density; fresh buffers may differ by
+  // one pixel because the monitor's logical dimensions are rounded.
+  const bool highDpi =
+      capture.monitor.scale > 1.0 && !capture.preserveSourceResolution;
+  const QSize nativeSize(
+      qRound(capture.previewSize.width() * capture.monitor.scale),
+      qRound(capture.previewSize.height() * capture.monitor.scale));
+  const bool nativeDensity =
+      !highDpi ||
+      (std::abs(capture.source.width() - nativeSize.width()) <= 1 &&
+       std::abs(capture.source.height() - nativeSize.height()) <= 1);
+  // Keep an unedited native crop intact instead of resampling its rounded
+  // edges. Other source densities retain the existing normalization path.
+  if (nativeDensity && annotations.isEmpty() &&
+      (backgroundStyle == BackgroundStyle::None ||
+       backgroundStyle == BackgroundStyle::Off)) {
+    setPngLogicalSize(cropped,
+                      renderedCaptureLogicalSize(capture, cropped.size()));
+    return cropped;
+  }
   const QSizeF outputScale = captureOutputScale(capture);
   const qreal scaleX = outputScale.width();
   const qreal scaleY = outputScale.height();
@@ -1583,7 +1642,7 @@ QImage applyRedactionsScaled(QImage image, const QVector<Annotation> &redactions
   return image;
 }
 
-bool loadClipboardImage(QImage &image, QString &error) {
+bool loadClipboardImage(QImage &image, QString &error, qint64 maxImageBytes) {
   image = {};
   error.clear();
 
@@ -1623,12 +1682,19 @@ bool loadClipboardImage(QImage &image, QString &error) {
   }
 
   bool receivedImageData = false;
+  bool refusedTooLarge = false;
   QString readError;
   for (const QString &mimeType : imageTypes) {
+    // The clipboard owner decides how much wl-paste delivers; stop reading
+    // at the limit and try the next, perhaps smaller, offered format.
     const ProcessResult pasted = runProcess(
         QStringLiteral("wl-paste"),
         {QStringLiteral("--no-newline"), QStringLiteral("--type"), mimeType},
-        {}, 5000);
+        {}, 5000, {}, maxImageBytes);
+    if (pasted.outputTooLarge) {
+      refusedTooLarge = true;
+      continue;
+    }
     if (!pasted.finished || pasted.exitCode != 0) {
       const QString detail = QString::fromUtf8(pasted.error).trimmed();
       if (!detail.isEmpty())
@@ -1641,6 +1707,11 @@ bool loadClipboardImage(QImage &image, QString &error) {
       return true;
   }
 
+  if (refusedTooLarge) {
+    error = QStringLiteral("Clipboard image is too large to open (over %1 MiB)")
+                .arg(maxImageBytes >> 20);
+    return false;
+  }
   if (!receivedImageData) {
     error = readError.isEmpty()
                 ? QStringLiteral("Could not read clipboard image")
@@ -1686,6 +1757,7 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   }
   OperationLog log;
   log.previewSize = logicalSize.isEmpty() ? image.size() : logicalSize;
+  log.recentId = QUuid::createUuid().toString(QUuid::Id128);
   setPngLogicalSize(image, log.previewSize);
   QString recentError;
   if (!recordRecentSnap(image, log, image, recentError))
@@ -1711,10 +1783,11 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
     if (saved.isEmpty())
       return false;
     if (mode == QuickOutputMode::Save)
-      sendCaptureNotification(QStringLiteral("Screenshot saved"), saved);
+      sendCaptureNotification(QStringLiteral("Screenshot saved"), saved,
+                              log.recentId);
     else
       sendCaptureNotification(QStringLiteral("Screenshot saved and copied"),
-                              saved);
+                              saved, log.recentId);
   } else {
     QFile::remove(path);
     sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
@@ -2414,6 +2487,8 @@ QJsonObject operationToJson(const Operation &operation) {
     object.insert(QStringLiteral("sourceEnd"), operation.cut.sourceEnd);
     object.insert(QStringLiteral("logicalStart"), operation.cut.logicalStart);
     object.insert(QStringLiteral("logicalEnd"), operation.cut.logicalEnd);
+    if (operation.cut.insert)
+      object.insert(QStringLiteral("insert"), true);
     break;
   }
   return object;
@@ -2487,6 +2562,7 @@ bool operationFromJson(const QJsonObject &object, Operation &operation,
         object.value(QStringLiteral("logicalStart")).toInt();
     operation.cut.logicalEnd =
         object.value(QStringLiteral("logicalEnd")).toInt();
+    operation.cut.insert = object.value(QStringLiteral("insert")).toBool();
     return true;
   }
   error = QStringLiteral("Operation log has an unknown operation type");
@@ -2537,7 +2613,10 @@ bool saveOperationLog(const QString &path, const OperationLog &log,
   return true;
 }
 
-bool loadOperationLog(const QString &path, OperationLog &log, QString &error) {
+bool loadOperationLog(const QString &path, OperationLog &log, QString &error,
+                      bool *notOperationLog) {
+  if (notOperationLog)
+    *notOperationLog = false;
   QFile file(path);
   if (!file.open(QIODevice::ReadOnly)) {
     error = QStringLiteral("Could not read operation log: %1").arg(path);
@@ -2548,11 +2627,21 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error) {
   if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
     error = QStringLiteral("Could not parse operation log: %1")
                 .arg(parseError.errorString());
+    // Well-formed JSON that is not an object is another program's; text that
+    // does not parse may be omasnap's own log, cut short.
+    if (notOperationLog)
+      *notOperationLog = parseError.error == QJsonParseError::NoError;
     return false;
   }
   const QJsonObject root = document.object();
-  if (root.value(QStringLiteral("version")).toInt() != 1) {
+  if (root.value(QStringLiteral("version")).toInt() != 1 ||
+      !root.value(QStringLiteral("ops")).isArray()) {
     error = QStringLiteral("Unsupported operation log version");
+    // Every log omasnap writes has a numeric version and an ops array; an
+    // object without both is some other program's JSON sharing the name.
+    if (notOperationLog)
+      *notOperationLog = !root.value(QStringLiteral("version")).isDouble() ||
+                         !root.value(QStringLiteral("ops")).isArray();
     return false;
   }
   OperationLog loaded;
@@ -2581,6 +2670,30 @@ bool loadOperationLog(const QString &path, OperationLog &log, QString &error) {
   return true;
 }
 
+bool loadSidecarOperationLog(const QString &imagePath, OperationLog &log,
+                             QString &error) {
+  const QString sidecar = operationLogPath(imagePath);
+  if (!QFile::exists(sidecar))
+    return true;
+  // The sidecar is only a naming convention: report.png opened from a
+  // download folder can sit beside another program's report.json. That file
+  // is not this image's edit history, so open the image plain instead of
+  // refusing it. A damaged omasnap log is still an error.
+  bool notOperationLog = false;
+  OperationLog loaded;
+  if (loadOperationLog(sidecar, loaded, error, &notOperationLog)) {
+    log = std::move(loaded);
+    return true;
+  }
+  if (!notOperationLog)
+    return false;
+  qWarning().noquote() << QStringLiteral("Ignoring %1: not an omasnap "
+                                         "operation log")
+                              .arg(sidecar);
+  error.clear();
+  return true;
+}
+
 bool copyTextToClipboard(const QString &text, QString &error) {
   if (text.isEmpty()) {
     error = QStringLiteral("No text found in selection");
@@ -2603,6 +2716,11 @@ QString recognizeText(const QImage &image, QString &error) {
     languages =
         qEnvironmentVariable("OMARCHY_OCR_LANGS", QStringLiteral("eng"));
   languages = languages.trimmed();
+  // Tesseract's OpenMP build starts a thread per core and spins them; on a
+  // screenshot that costs about three times the CPU and adds wall time
+  // instead of saving it. One thread reads the same text faster.
+  QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+  environment.insert(QStringLiteral("OMP_THREAD_LIMIT"), QStringLiteral("1"));
   const ProcessResult result = runProcess(
       QStringLiteral("tesseract"),
       {QStringLiteral("stdin"), QStringLiteral("stdout"),
@@ -2611,7 +2729,7 @@ QString recognizeText(const QImage &image, QString &error) {
        QStringLiteral("-l"), languages,
        QStringLiteral("--dpi"), QStringLiteral("300"),
        QStringLiteral("-c"), QStringLiteral("preserve_interword_spaces=1")},
-      payload, 30000);
+      payload, 30000, environment);
   if (!result.finished || result.exitCode != 0) {
     error = QStringLiteral("OCR failed for languages %1: %2")
                 .arg(languages, QString::fromUtf8(result.error).trimmed());
@@ -2623,32 +2741,111 @@ QString recognizeText(const QImage &image, QString &error) {
   return text;
 }
 
-QStringList captureNotificationArguments(const QString &message,
-                                         const QString &imagePath) {
+bool notifySavedCaptures() {
+  return qEnvironmentVariableIntValue("OMASNAP_NOTIFY") == 1;
+}
+
+namespace {
+
+// The --notify toast's wording lives in Omarchy's catalog under these keys.
+constexpr std::array<std::pair<const char *, const char *>, 4> kOmarchyText{{
+    {"Screenshot saved", "capture.screenshotSaved"},
+    {"Screenshot saved and copied", "capture.screenshotSavedCopied"},
+    {"Open", "capture.screenshotOpen"},
+    {"Edit", "capture.screenshotEdit"},
+}};
+
+/// Looks up the toast's wording with omarchy-i18n, all at once. English
+/// stays wherever a lookup fails or Omarchy has no entry and echoes the key.
+std::function<QString(const QString &)> omarchyText() {
+  std::array<QProcess, kOmarchyText.size()> lookups;
+  for (std::size_t index = 0; index < kOmarchyText.size(); ++index)
+    lookups[index].start(QStringLiteral("omarchy-i18n"),
+                         {QString::fromLatin1(kOmarchyText[index].second)});
+  QHash<QString, QString> words;
+  for (std::size_t index = 0; index < kOmarchyText.size(); ++index) {
+    QProcess &lookup = lookups[index];
+    if (!lookup.waitForFinished(1000)) {
+      lookup.kill();
+      lookup.waitForFinished(100);
+      continue;
+    }
+    const QString word = QString::fromUtf8(lookup.readAllStandardOutput()).trimmed();
+    if (lookup.exitCode() == 0 && !word.isEmpty() &&
+        word != QLatin1String(kOmarchyText[index].second))
+      words.insert(QString::fromLatin1(kOmarchyText[index].first), word);
+  }
+  return [words](const QString &english) { return words.value(english, english); };
+}
+
+} // namespace
+
+QStringList captureNotificationArguments(
+    const QString &message, const QString &imagePath, const QString &recentId,
+    bool actions, const std::function<QString(const QString &)> &text) {
+  const bool toast = actions && !imagePath.isEmpty();
+  const auto word = [&](const QString &english) {
+    return toast && text ? text(english) : english;
+  };
   QStringList arguments{QStringLiteral("-g"), QStringLiteral(""),
                         QStringLiteral("--app-name"), QStringLiteral("omasnap"),
-                        QStringLiteral("-t"), QStringLiteral("4500"), message};
-  if (!imagePath.isEmpty()) {
-    const QString imageUrl =
-        QUrl::fromLocalFile(imagePath).toString(QUrl::FullyEncoded);
-    QString omasnap = QDir(QCoreApplication::applicationDirPath())
-                          .filePath(QStringLiteral("omasnap"));
-    if (!QFileInfo::exists(omasnap))
-      omasnap = QStringLiteral("omasnap");
+                        QStringLiteral("-t"),
+                        toast ? QStringLiteral("7000") : QStringLiteral("4500"),
+                        word(message)};
+  if (imagePath.isEmpty())
+    return arguments;
+  QString omasnap = QDir(QCoreApplication::applicationDirPath())
+                        .filePath(QStringLiteral("omasnap"));
+  if (!QFileInfo::exists(omasnap))
+    omasnap = QStringLiteral("omasnap");
+  if (!toast) {
     // --exec consumes the rest of the command line as the click command's
     // argv, which omarchy-notification-send runs without shell parsing. It
     // must come last and be given as separate words, never one quoted string.
     arguments << QStringLiteral("Click to edit") << QStringLiteral("--image")
-              << imagePath << QStringLiteral("--exec") << omasnap << imageUrl;
+              << imagePath << QStringLiteral("--exec") << omasnap
+              << QUrl::fromLocalFile(imagePath).toString(QUrl::FullyEncoded);
+    return arguments;
   }
+  const QSize size = QImageReader(imagePath).size();
+  const QFileInfo file(imagePath);
+  if (size.isValid() && file.exists()) {
+    const QLocale locale;
+    arguments << QStringLiteral("%1 × %2 · %3")
+                     .arg(locale.toString(size.width()),
+                          locale.toString(size.height()),
+                          locale.formattedDataSize(file.size(), 1,
+                                                   QLocale::DataSizeSIFormat));
+  }
+  // Each action's argv runs without shell parsing, with the --with words
+  // appended, so the path stays one word however it is spelled.
+  arguments << QStringLiteral("--image") << imagePath
+            << QStringLiteral("--action") << word(QStringLiteral("Open"))
+            << QStringLiteral("xdg-open")
+            << QStringLiteral("--action") << word(QStringLiteral("Edit")) << omasnap;
+  // Edit reopens the capture's layers and undo history from the recent
+  // shelf; the saved image, appended by --with, is the fallback once the
+  // shelf has dropped it.
+  if (!recentId.isEmpty())
+    arguments << QStringLiteral("--recent") << recentId;
+  arguments << QStringLiteral("--with")
+            << imagePath;
   return arguments;
 }
 
-void sendCaptureNotification(const QString &message, const QString &imagePath) {
+void sendCaptureNotification(
+    const QString &message, const QString &imagePath, const QString &recentId,
+    const std::function<bool(const QString &, const QStringList &)> &launcher) {
   if (hostModeActive())
     return; // The host reports results its own way.
-  QProcess::startDetached(QStringLiteral("omarchy-notification-send"),
-                          captureNotificationArguments(message, imagePath));
+  const QString program = QStringLiteral("omarchy-notification-send");
+  const bool toast = notifySavedCaptures() && !imagePath.isEmpty();
+  const QStringList arguments = captureNotificationArguments(
+      message, imagePath, recentId, toast,
+      toast ? omarchyText() : std::function<QString(const QString &)>{});
+  if (!(launcher ? launcher(program, arguments)
+                 : QProcess::startDetached(program, arguments)))
+    qWarning("Could not start %s", qPrintable(program));
 }
 
 void describeFileCapture(CaptureData &capture, QImage image,
@@ -2659,9 +2856,9 @@ void describeFileCapture(CaptureData &capture, QImage image,
   QSize logicalSize = pngLogicalSize(image);
   // Editable documents take precedence: their operations use the source
   // canvas's coordinates, whereas a PNG tag describes its flattened pixels.
-  if (log.previewSize.isValid() && !log.previewSize.isEmpty() &&
-      log.previewSize.width() <= image.width() &&
-      log.previewSize.height() <= image.height()) {
+  // Both obey the same scale bound.
+  if (log.previewSize.isValid() &&
+      logicalScaleAllowed(image.size(), log.previewSize)) {
     logicalSize = log.previewSize;
   }
   if (!logicalSize.isEmpty()) {

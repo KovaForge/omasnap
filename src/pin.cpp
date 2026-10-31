@@ -38,6 +38,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QProcess>
+#include <QScreen>
 #include <QSocketNotifier>
 #include <QShowEvent>
 #include <QCloseEvent>
@@ -117,16 +118,13 @@ QString sharedPinPath(const QString &path, const QString &shared,
   if (!shared.isEmpty() && QFileInfo::exists(shared))
     return shared;
   OperationLog metadata;
-  const QString sidecar = operationLogPath(path);
-  if (QFile::exists(sidecar)) {
-    if (!loadOperationLog(sidecar, metadata, error))
-      return {};
-    if (!metadata.savedPath.isEmpty()) {
-      if (QFileInfo(metadata.savedPath).isFile())
-        return metadata.savedPath;
-      error = QStringLiteral("Saved screenshot is no longer available");
-      return {};
-    }
+  if (!loadSidecarOperationLog(path, metadata, error))
+    return {};
+  if (!metadata.savedPath.isEmpty()) {
+    if (QFileInfo(metadata.savedPath).isFile())
+      return metadata.savedPath;
+    error = QStringLiteral("Saved screenshot is no longer available");
+    return {};
   }
   const QFileInfo source(path);
   if (!source.isFile()) {
@@ -1368,15 +1366,17 @@ protected:
   }
 
   void reopenInEditor() {
+    const QString monitor = screen() ? screen()->name() : QString();
     runAction([program = QCoreApplication::applicationFilePath(), path = path_,
-               document = pinDocument_]() mutable -> ActionResult {
+               document = pinDocument_, monitor]() mutable -> ActionResult {
       QString error;
       if (!document)
         document = copyPinDocument(path, error);
       if (!document)
         return {error, {}, {}};
       const QStringList arguments{QStringLiteral("--file"), document->path(),
-                                   QStringLiteral("--pin-document"), document->path()};
+                                   QStringLiteral("--pin-document"), document->path(),
+                                   QStringLiteral("--handoff-monitor"), monitor};
       if (!QProcess::startDetached(program, arguments))
         return {QStringLiteral("Could not start omasnap"), {}, document};
       return {{}, {}, document};
@@ -1626,7 +1626,7 @@ private:
     expiry_.setKept(!expiry_.kept());
     QToolTip::hideText();
     showToast(expiry_.kept() ? QStringLiteral("Pinned")
-                             : QStringLiteral("Fades after 10 seconds"));
+                             : QStringLiteral("Fades after 7 seconds"));
   }
 
   QPainterPath cardPath() const {

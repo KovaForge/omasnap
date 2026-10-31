@@ -12,6 +12,7 @@
 #include "pin.hpp"
 #include "pin-file.hpp"
 #include "recent-snaps.hpp"
+#include "shortcut-guide.hpp"
 #include "startup-timing.hpp"
 
 #include <LayerShellQt/Window>
@@ -221,9 +222,11 @@ int runOmasnap(int argc, char **argv) {
   configureCaptureCommandLine(parser);
   parser.process(application);
   startupTimingMark("command line parsed");
-  // After parsing: --version, --help and bad options exit() inside process(),
-  // and the theme watcher's first load runs on a worker. Starting it earlier
-  // let exit() tear down the static regexes that load was using (SIGSEGV).
+  // The environment carries --notify to the pins and editors this starts.
+  if (parser.isSet(QStringLiteral("notify")))
+    qputenv("OMASNAP_NOTIFY", "1");
+  // After parsing: --help and --version exit() inside process(), which skips
+  // ~QApplication's wait for the theme loader thread and crashes its teardown.
   initializeChromeTheme();
 
   QString filePath = parser.value(QStringLiteral("file"));
@@ -351,6 +354,15 @@ int runOmasnap(int argc, char **argv) {
     qCritical() << "Clipboard input cannot be combined with another target";
     return 2;
   }
+  // A --notify toast's Edit reopens its capture's layers from the recent
+  // shelf, like the overlay's recent cards; the image given alongside is the
+  // fallback once the shelf has dropped that capture.
+  std::optional<RecentSnap> reopenedRecent;
+  if (parser.isSet(QStringLiteral("recent"))) {
+    reopenedRecent = findRecentSnap(parser.value(QStringLiteral("recent")));
+    if (reopenedRecent)
+      filePath = reopenedRecent->sourcePath;
+  }
   const bool editingImage = clipboardInput || !filePath.isEmpty();
   if (editingImage && quickOutputMode != QuickOutputMode::None) {
     qCritical()
@@ -453,9 +465,7 @@ int runOmasnap(int argc, char **argv) {
         return 1;
       }
       inputName = localFile;
-      const QString sidecar = operationLogPath(localFile);
-      if (QFile::exists(sidecar) &&
-          !loadOperationLog(sidecar, restoredLog, error)) {
+      if (!loadSidecarOperationLog(localFile, restoredLog, error)) {
         qCritical().noquote()
             << QStringLiteral("Could not restore operation log: %1").arg(error);
         return 1;
@@ -567,6 +577,8 @@ int runOmasnap(int argc, char **argv) {
   CaptureEditor editor(std::move(capture), captureMode, quickOutputMode,
                        restoredLog, nullptr, editorWindowMode && !editingImage);
   editor.setPinDocument(std::move(pinDocument));
+  if (reopenedRecent)
+    editor.setEditingRecent(std::move(*reopenedRecent));
   startupTimingMark("CaptureEditor constructed");
   editor.setScreen(targetScreen);
   if (windowedEditorProcess && editingImage) {
@@ -672,6 +684,7 @@ int runOmasnap(int argc, char **argv) {
     // The closed editor may still be retaining its recent document. A fresh
     // capture must not mistake that background save for an active overlay.
     editor.hide();
+    ShortcutGuide::finishSavingChoice();
     instanceLock.unlock();
     return result;
   }
@@ -705,6 +718,7 @@ int runOmasnap(int argc, char **argv) {
 
   const int result = application.exec();
   editor.hide();
+  ShortcutGuide::finishSavingChoice();
   instanceLock.unlock();
   return result;
 }
