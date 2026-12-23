@@ -275,6 +275,15 @@ bool checkHostedCapture(QTemporaryDir &directory, QString &error) {
   fileSession.clickCopies = true;
   fileSession.escDiscards = true;
 
+  // Finished and discarded captures must not stay in the runtime directory.
+  const auto workingFiles = [] {
+    const QStringList names =
+        QDir(secureRuntimeDirectory())
+            .entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
+    return QSet<QString>(names.begin(), names.end());
+  };
+  const QSet<QString> workingBefore = workingFiles();
+
   // 1) Left-click on image copies and closes with action="copy".
   QFile::remove(resultPath);
   QFile::remove(output);
@@ -343,6 +352,11 @@ bool checkHostedCapture(QTemporaryDir &directory, QString &error) {
       error = QStringLiteral("Esc with host escDiscards did not emit status=discarded");
       return false;
     }
+  }
+
+  if (!(workingFiles() - workingBefore).isEmpty()) {
+    error = QStringLiteral("A copied or discarded hosted capture left its working copy behind");
+    return false;
   }
 
   // 4) Picking a tool clears click-to-copy mode; left-click no longer copies.

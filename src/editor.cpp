@@ -4412,7 +4412,7 @@ void CaptureEditor::discardHosted() {
   host.status = QStringLiteral("discarded");
   host.target = hostSession()->target;
   reportHostResult(host);
-  snapshotPath_.clear();
+  // Keep snapshotPath_: the destructor deletes the working copy it names.
   close();
 }
 
