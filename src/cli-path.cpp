@@ -175,6 +175,16 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
       QStringLiteral("no-recents"),
       QStringLiteral("Host mode: keep the capture off the recents shelf."));
   parser.addOption(noRecentsOption);
+  const QCommandLineOption hostClickCopyOption(
+      QStringLiteral("host-click-copy"),
+      QStringLiteral("Host mode: left-click the image before picking a tool to "
+                     "copy and close; right-click discards."));
+  parser.addOption(hostClickCopyOption);
+  const QCommandLineOption hostEscDiscardsOption(
+      QStringLiteral("host-esc-discards"),
+      QStringLiteral("Host mode: Esc discards the capture instead of keeping "
+                     "the original."));
+  parser.addOption(hostEscDiscardsOption);
   const QCommandLineOption capabilitiesOption(
       QStringLiteral("host-capabilities"),
       QStringLiteral("Print what host mode needs from this session as JSON, "

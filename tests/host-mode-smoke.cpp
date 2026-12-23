@@ -69,10 +69,12 @@ bool checkHelpers(QString &error) {
   ok.region = {120, 80, 1003, 800};
   ok.window = HostWindowInfo{QStringLiteral("firefox"), QStringLiteral("Title"),
                              QStringLiteral("0x5559")};
+  ok.action = QStringLiteral("copy");
   const QJsonObject json = hostResultJson(ok, QStringLiteral("1.22.0"));
   const QJsonObject jsonRegion = json.value(QStringLiteral("region")).toObject();
   if (json.value(QStringLiteral("schemaVersion")).toInt() != 1 ||
       json.value(QStringLiteral("status")).toString() != QStringLiteral("ok") ||
+      json.value(QStringLiteral("action")).toString() != QStringLiteral("copy") ||
       json.value(QStringLiteral("target")).toString() != QStringLiteral("region") ||
       json.value(QStringLiteral("pixelWidth")).toInt() != 2006 ||
       json.value(QStringLiteral("logicalHeight")).toInt() != 800 ||
@@ -256,6 +258,150 @@ bool checkHostedCapture(QTemporaryDir &directory, QString &error) {
         readJson(resultPath).value(QStringLiteral("status")).toString() !=
             QStringLiteral("cancelled")) {
       error = QStringLiteral("Esc in a hosted overlay did not resolve to cancelled");
+      return false;
+    }
+  }
+
+  // Hosted file mode with click-to-copy and Esc-to-discard: left-click copies
+  // with action="copy", right-click or Esc emits status="discarded", and
+  // picking a tool restores normal editing.
+  CaptureData fileCapture;
+  QImage sourceImage(400, 300, QImage::Format_ARGB32_Premultiplied);
+  sourceImage.fill(QColor(QStringLiteral("#224466")));
+  describeFileCapture(fileCapture, sourceImage, {});
+
+  HostSession fileSession = session;
+  fileSession.target = QStringLiteral("file");
+  fileSession.clickCopies = true;
+  fileSession.escDiscards = true;
+
+  // 1) Left-click on image copies and closes with action="copy".
+  QFile::remove(resultPath);
+  QFile::remove(output);
+  setHostSession(fileSession);
+  {
+    CaptureEditor editor(fileCapture, CaptureEditor::CaptureMode::File);
+    editor.resize(800, 600);
+    editor.show();
+    QApplication::processEvents();
+    if (!editor.clickCopiesActive()) {
+      error = QStringLiteral("Hosted file editor did not start in click-to-copy mode");
+      return false;
+    }
+    const QPoint center = editor.sourceFrameWidgetRectForTest().center().toPoint();
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, center);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, center);
+    editor.waitForExport();
+    const QJsonObject json = readJson(resultPath);
+    if (editor.isVisible() || !QFile::exists(output) ||
+        json.value(QStringLiteral("status")).toString() != QStringLiteral("ok") ||
+        json.value(QStringLiteral("action")).toString() != QStringLiteral("copy")) {
+      error = QStringLiteral("Left-click in host click-to-copy mode did not finish with action=copy");
+      return false;
+    }
+  }
+
+  // 2) Right-click discards with status="discarded" and exit code 3.
+  QFile::remove(resultPath);
+  QFile::remove(output);
+  setHostSession(fileSession);
+  {
+    CaptureEditor editor(fileCapture, CaptureEditor::CaptureMode::File);
+    editor.resize(800, 600);
+    editor.show();
+    QApplication::processEvents();
+    const QPoint center = editor.sourceFrameWidgetRectForTest().center().toPoint();
+    QTest::mousePress(&editor, Qt::RightButton, Qt::NoModifier, center);
+    QTest::mouseRelease(&editor, Qt::RightButton, Qt::NoModifier, center);
+    QApplication::processEvents();
+    const QJsonObject json = readJson(resultPath);
+    if (editor.isVisible() || QFile::exists(output) ||
+        !hostResultReported() ||
+        hostExitCodeForReported(0) != kHostExitCancelled ||
+        json.value(QStringLiteral("status")).toString() != QStringLiteral("discarded")) {
+      error = QStringLiteral("Right-click in host click-to-copy mode did not emit status=discarded");
+      return false;
+    }
+  }
+
+  // 3) Esc discards when escDiscards is enabled.
+  QFile::remove(resultPath);
+  QFile::remove(output);
+  setHostSession(fileSession);
+  {
+    CaptureEditor editor(fileCapture, CaptureEditor::CaptureMode::File);
+    editor.resize(800, 600);
+    editor.show();
+    QApplication::processEvents();
+    QTest::keyClick(&editor, Qt::Key_Escape);
+    QApplication::processEvents();
+    const QJsonObject json = readJson(resultPath);
+    if (editor.isVisible() || QFile::exists(output) ||
+        !hostResultReported() ||
+        hostExitCodeForReported(0) != kHostExitCancelled ||
+        json.value(QStringLiteral("status")).toString() != QStringLiteral("discarded")) {
+      error = QStringLiteral("Esc with host escDiscards did not emit status=discarded");
+      return false;
+    }
+  }
+
+  // 4) Picking a tool clears click-to-copy mode; left-click no longer copies.
+  QFile::remove(resultPath);
+  QFile::remove(output);
+  setHostSession(fileSession);
+  {
+    CaptureEditor editor(fileCapture, CaptureEditor::CaptureMode::File);
+    editor.resize(800, 600);
+    editor.show();
+    QApplication::processEvents();
+    QTest::keyClick(&editor, Qt::Key_V);
+    QApplication::processEvents();
+    if (editor.clickCopiesActive()) {
+      error = QStringLiteral("Picking Select (V) did not leave click-to-copy mode");
+      return false;
+    }
+    const QPoint center = editor.sourceFrameWidgetRectForTest().center().toPoint();
+    QTest::mousePress(&editor, Qt::LeftButton, Qt::NoModifier, center);
+    QTest::mouseRelease(&editor, Qt::LeftButton, Qt::NoModifier, center);
+    QApplication::processEvents();
+    if (!editor.isVisible() || hostResultReported()) {
+      error = QStringLiteral("Left-click after picking a tool still closed the editor");
+      return false;
+    }
+    // Enter finishes with action="both".
+    QTest::keyClick(&editor, Qt::Key_Return);
+    editor.waitForExport();
+    const QJsonObject json = readJson(resultPath);
+    if (editor.isVisible() ||
+        json.value(QStringLiteral("status")).toString() != QStringLiteral("ok") ||
+        json.value(QStringLiteral("action")).toString() != QStringLiteral("both")) {
+      error = QStringLiteral("Enter in hosted file mode did not report action=both");
+      return false;
+    }
+  }
+
+  // 5) Default hosted file mode (flags off) keeps Esc as cancelled (not discarded).
+  QFile::remove(resultPath);
+  QFile::remove(output);
+  HostSession defaultFileSession = session;
+  defaultFileSession.target = QStringLiteral("file");
+  setHostSession(defaultFileSession);
+  {
+    CaptureEditor editor(fileCapture, CaptureEditor::CaptureMode::File);
+    editor.resize(800, 600);
+    editor.show();
+    QApplication::processEvents();
+    if (editor.clickCopiesActive()) {
+      error = QStringLiteral("Default hosted file mode enabled click-to-copy without the flag");
+      return false;
+    }
+    QTest::keyClick(&editor, Qt::Key_Escape);
+    QApplication::processEvents();
+    if (editor.isVisible() || hostResultReported() ||
+        finishHostRun(0, defaultFileSession.target) != kHostExitCancelled ||
+        readJson(resultPath).value(QStringLiteral("status")).toString() !=
+            QStringLiteral("cancelled")) {
+      error = QStringLiteral("Default hosted file mode Esc did not resolve to cancelled");
       return false;
     }
   }

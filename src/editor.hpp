@@ -71,8 +71,13 @@ public:
 signals:
   /** Emitted (GUI thread) after a background monitor capture finishes. */
   void captureReady(bool ok, const QString &error);
+  /** Emitted when host quick-copy mode ends because the user picked a tool. */
+  void clickCopiesCleared();
 
 public:
+  [[nodiscard]] bool clickCopiesActive() const { return clickCopies_; }
+  void copyIfClickCopies();
+  void discardIfClickCopies();
   /**
    * Kicks off the monitor pixel capture in the background. The overlay stays
    * interactive (showing a "Capturing…" state) until it lands, then emits
@@ -677,6 +682,9 @@ private:
   void completeFinish(const FinishResult &result);
   /// Host mode: reports the finished output (or its failure) and closes.
   void completeHostFinish(const FinishResult &result);
+  /// Host mode: reports status "discarded" and closes without output.
+  void discardHosted();
+  void clearClickCopies();
   void handleEscape();
   void handleToolbar(const QString &action);
   void paintEdit(QPainter &painter);
@@ -1008,6 +1016,8 @@ private:
   QFutureWatcher<ReopenResult> reopenWatcher_;
   QFutureWatcher<QImage> backdropWatcher_;
   bool reopenPending_ = false;
+  bool clickCopies_ = false;
+  bool escDiscards_ = false;
   /// The region being read (annotation coordinates). While tesseract runs a
   /// scan band sweeps it; once done the recognized text sits over it for a
   /// few seconds (or until the next click/key) so you can see what was copied.

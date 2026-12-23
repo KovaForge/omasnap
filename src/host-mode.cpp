@@ -39,7 +39,8 @@ QString reportedStatus;
 int exitCodeForStatus(const QString &status) {
   if (status == QStringLiteral("ok"))
     return kHostExitOk;
-  if (status == QStringLiteral("cancelled"))
+  if (status == QStringLiteral("cancelled") ||
+      status == QStringLiteral("discarded"))
     return kHostExitCancelled;
   if (status == QStringLiteral("usage"))
     return kHostExitUsage;
@@ -135,6 +136,8 @@ QJsonObject hostResultJson(const HostResult &result, const QString &version) {
     }
     object.insert(QStringLiteral("annotated"), result.annotated);
     object.insert(QStringLiteral("documentPath"), QJsonValue());
+    if (!result.action.isEmpty())
+      object.insert(QStringLiteral("action"), result.action);
   } else if (!result.error.isEmpty()) {
     object.insert(QStringLiteral("error"), result.error);
   }

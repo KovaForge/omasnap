@@ -232,6 +232,8 @@ int runOmasnap(int argc, char **argv) {
     if (parser.isSet(QStringLiteral("result-json")))
       session.resultPath = parser.value(QStringLiteral("result-json"));
     session.recents = !parser.isSet(QStringLiteral("no-recents"));
+    session.clickCopies = parser.isSet(QStringLiteral("host-click-copy"));
+    session.escDiscards = parser.isSet(QStringLiteral("host-esc-discards"));
     session.version = QString::fromLatin1(OMASNAP_VERSION);
     session.target = QStringLiteral("smart");
     setHostSession(session);
@@ -251,8 +253,11 @@ int runOmasnap(int argc, char **argv) {
   } else if (parser.isSet(QStringLiteral("output")) ||
              parser.isSet(QStringLiteral("result-json")) ||
              parser.isSet(QStringLiteral("region")) ||
-             parser.isSet(QStringLiteral("no-recents"))) {
-    qCritical() << "--output, --result-json, --region and --no-recents need --host";
+             parser.isSet(QStringLiteral("no-recents")) ||
+             parser.isSet(QStringLiteral("host-click-copy")) ||
+             parser.isSet(QStringLiteral("host-esc-discards"))) {
+    qCritical() << "--output, --result-json, --region, --no-recents, "
+                   "--host-click-copy and --host-esc-discards need --host";
     return 2;
   }
 
@@ -714,12 +719,69 @@ int runOmasnap(int argc, char **argv) {
   layerWindow->setActivateOnShow(true);
   editor.setLayerWindow(layerWindow);
   OverlayDismissal overlayDismissal(editor);
+  // In host click-to-copy mode, catch clicks on secondary monitors so clicking
+  // outside the editor copies (left) or discards (right) instead of passing
+  // through to an underlying app. Uses 1/255 alpha so Hyprland delivers input.
+  class OutsideClickCatcher final : public QWidget {
+  public:
+    explicit OutsideClickCatcher(CaptureEditor &owner) : owner_(owner) {
+      setAttribute(Qt::WA_TranslucentBackground);
+      setWindowFlags(Qt::FramelessWindowHint);
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *) override {
+      QPainter painter(this);
+      painter.fillRect(rect(), QColor(0, 0, 0, 1));
+    }
+    void mousePressEvent(QMouseEvent *event) override {
+      if (event->button() == Qt::LeftButton)
+        owner_.copyIfClickCopies();
+      else if (event->button() == Qt::RightButton)
+        owner_.discardIfClickCopies();
+    }
+
+  private:
+    CaptureEditor &owner_;
+  };
+  std::vector<std::unique_ptr<OutsideClickCatcher>> outsideCatchers;
+  if (hosted && editingImage && editor.clickCopiesActive()) {
+    for (QScreen *screen : QGuiApplication::screens()) {
+      if (screen == targetScreen)
+        continue;
+      auto catcher = std::make_unique<OutsideClickCatcher>(editor);
+      catcher->setGeometry(screen->geometry());
+      catcher->winId();
+      if (auto *outsideLayer = LayerShellQt::Window::get(catcher->windowHandle())) {
+        outsideLayer->setScope(QStringLiteral("omasnap-outside"));
+        outsideLayer->setScreen(screen);
+        outsideLayer->setLayer(LayerShellQt::Window::LayerOverlay);
+        outsideLayer->setAnchors(anchors);
+        outsideLayer->setExclusiveZone(-1);
+        outsideLayer->setKeyboardInteractivity(
+            LayerShellQt::Window::KeyboardInteractivityNone);
+        outsideLayer->setActivateOnShow(false);
+        catcher->show();
+        outsideCatchers.push_back(std::move(catcher));
+      }
+    }
+    auto closeCatchers = [&outsideCatchers] {
+      for (auto &catcher : outsideCatchers)
+        catcher->close();
+      outsideCatchers.clear();
+    };
+    QObject::connect(&editor, &CaptureEditor::clickCopiesCleared, &editor,
+                     closeCatchers);
+  }
   startupTimingMark("layer surface configured");
   editor.show();
   editor.setFocus(Qt::ActiveWindowFocusReason);
   startupTimingMark("show requested; entering event loop");
 
   const int result = application.exec();
+  for (auto &catcher : outsideCatchers)
+    catcher->close();
+  outsideCatchers.clear();
   editor.hide();
   finishSavingStateMarkers();
   instanceLock.unlock();

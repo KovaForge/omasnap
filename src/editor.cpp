@@ -1041,6 +1041,12 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     setStatus(QStringLiteral("Capturing screen…"));
   } else if (mode == CaptureMode::Fullscreen || mode == CaptureMode::File) {
     editedMode_ = CaptureMode::Fullscreen;
+    if (mode == CaptureMode::File) {
+      if (const HostSession *host = hostSession()) {
+        clickCopies_ = host->clickCopies;
+        escDiscards_ = host->escDiscards;
+      }
+    }
     if (ops_.isEmpty())
       selection_ = QRectF(QPointF(), capture_.previewSize);
     else
@@ -1058,6 +1064,12 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
                              "this large · crop it if you need it elsewhere")
                   .arg(capture_.previewSize.width())
                   .arg(capture_.previewSize.height())
+        : mode == CaptureMode::File && clickCopies_
+            ? (escDiscards_
+                   ? QStringLiteral("Click to copy · right-click or Esc to "
+                                    "discard · pick a tool to annotate")
+                   : QStringLiteral("Click to copy · right-click to discard · "
+                                    "pick a tool to annotate"))
         : mode == CaptureMode::File
             ? QStringLiteral("Editing image from file · Copy/Save to output")
             : QStringLiteral("Full screen selected · native resolution · "
@@ -3655,6 +3667,10 @@ void CaptureEditor::handleEscape() {
   endNudgeRun();
   acceptText(true);
   cancelEditInteraction();
+  if (hostModeActive() && escDiscards_) {
+    discardHosted();
+    return;
+  }
   dismissEditor();
 }
 
@@ -3686,7 +3702,8 @@ void CaptureEditor::cancelEditInteraction() {
 }
 
 void CaptureEditor::dismissEditor(bool remember) {
-  if (!pinDocument_ && (!remember || phase_ != Phase::Edit || selection_.isEmpty())) {
+  const bool keepRecent = remember && (!hostModeActive() || hostSession()->recents);
+  if (!pinDocument_ && (!keepRecent || phase_ != Phase::Edit || selection_.isEmpty())) {
     close();
     return;
   }
@@ -4375,9 +4392,45 @@ void CaptureEditor::completeHostFinish(const FinishResult &result) {
   }
   host.annotated = !annotations_.isEmpty() ||
                    backgroundStyle_ != BackgroundStyle::None;
+  host.action = result.mode == OutputMode::Copy ||
+                        result.mode == OutputMode::CopyAndPreview
+                    ? QStringLiteral("copy")
+                : result.mode == OutputMode::Save
+                    ? QStringLiteral("save")
+                    : QStringLiteral("both");
   reportHostResult(host);
   snapshotPath_.clear();
   close();
+}
+
+void CaptureEditor::discardHosted() {
+  if (!hostModeActive()) {
+    close();
+    return;
+  }
+  HostResult host;
+  host.status = QStringLiteral("discarded");
+  host.target = hostSession()->target;
+  reportHostResult(host);
+  snapshotPath_.clear();
+  close();
+}
+
+void CaptureEditor::clearClickCopies() {
+  if (!clickCopies_)
+    return;
+  clickCopies_ = false;
+  emit clickCopiesCleared();
+}
+
+void CaptureEditor::copyIfClickCopies() {
+  if (phase_ == Phase::Edit && !busy_ && !capturePending_ && clickCopies_)
+    finish(OutputMode::Copy);
+}
+
+void CaptureEditor::discardIfClickCopies() {
+  if (phase_ == Phase::Edit && !busy_ && !capturePending_ && clickCopies_)
+    discardHosted();
 }
 
 void CaptureEditor::completeFinish(const FinishResult &result) {
@@ -4414,6 +4467,11 @@ void CaptureEditor::completeFinish(const FinishResult &result) {
 void CaptureEditor::handleToolbar(const QString &action) {
   const Tool toolBefore = tool_;
   const QString statusBefore = status_;
+  const bool wasClickCopies = clickCopies_;
+  if (action != QStringLiteral("copy") && action != QStringLiteral("both") &&
+      action != QStringLiteral("save") && action != QStringLiteral("close") &&
+      action != QStringLiteral("pin"))
+    clearClickCopies();
   if (action == QStringLiteral("tool-select"))
     tool_ = Tool::Select;
   else if (action.startsWith(QStringLiteral("tool-arrow-"))) {
@@ -4522,7 +4580,8 @@ void CaptureEditor::handleToolbar(const QString &action) {
     finish(OutputMode::Save);
   else if (action == QStringLiteral("close"))
     handleEscape();
-  if (tool_ != toolBefore && status_ == statusBefore)
+  if ((tool_ != toolBefore || (wasClickCopies && !clickCopies_)) &&
+      status_ == statusBefore)
     setStatus(toolStatus());
   updatePointerCursor();
   update();
@@ -4949,7 +5008,9 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
   // Arming a tool says what it is set to, so its options are discoverable
   // without pressing keys to find out. Handlers that report something more
   // specific (a restyled layer, a toggled fill) have already set it.
-  if (tool_ != toolBefore && status_ == statusBefore)
+  const bool wasClickCopies = clickCopies_;
+  clearClickCopies();
+  if ((tool_ != toolBefore || wasClickCopies) && status_ == statusBefore)
     setStatus(toolStatus());
   updatePointerCursor();
   update();
@@ -5827,6 +5888,8 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
         acceptText();
       if (dragging_) {
         cancelEditInteraction();
+      } else if (clickCopies_) {
+        discardHosted();
       } else if (tool_ != Tool::Select || selectedAnnotation_ >= 0) {
         tool_ = Tool::Select;
         selectedAnnotation_ = -1;
@@ -5930,6 +5993,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
   if (tool_ == Tool::Select && selectedAnnotations_.isEmpty()) {
     const int cropHandle = cropHandleAt(cursor_);
     if (cropHandle >= 0) {
+      clearClickCopies();
       originalSelection_ = selection_;
       cropDragImageRect_ = sourceFrameWidgetRect();
       interaction_ = static_cast<Interaction>(
@@ -5944,6 +6008,10 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
       update();
       return;
     }
+  }
+  if (clickCopies_) {
+    finish(OutputMode::Copy);
+    return;
   }
   if (!editViewportRect().contains(cursor_))
     return;
@@ -7972,7 +8040,7 @@ void CaptureEditor::paintEdit(QPainter &painter) {
         painter.drawRoundedRect(handle, 3, 3);
   }
 
-  const QString currentTool = toolAction(tool_);
+  const QString currentTool = clickCopies_ ? QString() : toolAction(tool_);
   const QFont buttonFont = chromeFont(11, true);
   painter.setFont(buttonFont);
   QVector<qreal> toolbarDividers;
@@ -7989,13 +8057,14 @@ void CaptureEditor::paintEdit(QPainter &painter) {
   const ToolbarButton *hoveredButton = nullptr;
   for (const ToolbarButton &button : buttons) {
     const bool selected =
-        button.action == currentTool ||
-        (button.action.startsWith(QStringLiteral("tool-arrow-")) &&
-         tool_ == Tool::Arrow) ||
-        (button.action == QStringLiteral("shape-rectangle") &&
-         tool_ == Tool::Rectangle) ||
-        (button.action == QStringLiteral("shape-ellipse") &&
-         tool_ == Tool::Ellipse) ||
+        (!clickCopies_ &&
+         (button.action == currentTool ||
+          (button.action.startsWith(QStringLiteral("tool-arrow-")) &&
+           tool_ == Tool::Arrow) ||
+          (button.action == QStringLiteral("shape-rectangle") &&
+           tool_ == Tool::Rectangle) ||
+          (button.action == QStringLiteral("shape-ellipse") &&
+           tool_ == Tool::Ellipse))) ||
         (button.action == QStringLiteral("shape-fill") && fillShapes_) ||
         (button.action == QStringLiteral("background") && hasBackground) ||
         (button.action == QStringLiteral("palette") && colorPaletteOpen_) ||

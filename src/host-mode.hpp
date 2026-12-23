@@ -16,7 +16,7 @@
 class QImage;
 
 /** Host-mode protocol version reported by `--host-capabilities`. */
-inline constexpr int kHostModeVersion = 1;
+inline constexpr int kHostModeVersion = 2;
 
 /** Exit codes shared with hosts. */
 inline constexpr int kHostExitOk = 0;
@@ -37,6 +37,10 @@ struct HostSession {
   QString version;
   /** Requested target ("smart", "region", ...) reported in results. */
   QString target;
+  /** File + host mode: left-click image before picking a tool copies and closes; right-click discards. */
+  bool clickCopies = false;
+  /** File + host mode: Esc discards the capture instead of cancelling. */
+  bool escDiscards = false;
 };
 
 struct HostWindowInfo {
@@ -46,10 +50,12 @@ struct HostWindowInfo {
 };
 
 struct HostResult {
-  /** "ok", "cancelled" or "error". */
+  /** "ok", "cancelled", "discarded" or "error". */
   QString status;
   /** "smart", "region", "window", "fullscreen", "scroll" or "file". */
   QString target;
+  /** "copy", "save" or "both" when status is "ok" from an output action; empty otherwise. */
+  QString action;
   QString path;
   QSize pixelSize;
   QSize logicalSize;
